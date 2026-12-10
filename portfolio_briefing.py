@@ -643,8 +643,8 @@ def build_alert_lines(quotes, errors):
     return alerts[:6] if alerts else ["특이사항 없음"]
 
 
-def build_rebalancing_lines(quotes):
-    """목표 비중과 현재 비중의 차이로 신규 매수 우선순위를 만든다."""
+def build_rebalancing_lines(quotes, rebalance_band_pct=None):
+    """목표 비중과 현재 비중의 차이로 신규 매수 우선순위와 매도 대상을 만든다."""
     rows = []
     for item in quotes:
         target = item.get("target_weight_pct")
@@ -652,7 +652,9 @@ def build_rebalancing_lines(quotes):
         if target in (None, "") or current in (None, ""):
             continue
         gap = float(current) - float(target)
-        if gap <= -1:
+        if rebalance_band_pct is not None and gap > float(rebalance_band_pct):
+            action = f"밴드 {float(rebalance_band_pct):g}%p 초과 → 목표까지 매도"
+        elif gap <= -1:
             action = "신규 매수 우선"
         elif gap >= 1:
             action = "신규 매수 보류"
@@ -672,6 +674,7 @@ def build_content(
     performance_summary=None,
     dividend_summary=None,
     realized_summary=None,
+    rebalance_band_pct=None,
 ):
     extra_profit = sum(
         summary["amount"] for summary in (dividend_summary, realized_summary) if summary
@@ -685,7 +688,7 @@ def build_content(
 
     surge_text = ", ".join(item["ticker"] for item in surges) if surges else "없음"
     drop_text = ", ".join(item["ticker"] for item in drops) if drops else "없음"
-    rebalancing_rows = build_rebalancing_lines(quotes)
+    rebalancing_rows = build_rebalancing_lines(quotes, rebalance_band_pct)
 
     usd_to_krw = next((q["usd_to_krw"] for q in quotes if q.get("usd_to_krw")), None)
     index_lines_list = [
@@ -1079,6 +1082,7 @@ def main():
             performance_summary,
             dividend_summary,
             realized_summary,
+            trading_config.get("rebalance_band_pct"),
         )
 
         next_step += 1

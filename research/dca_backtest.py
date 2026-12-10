@@ -6,7 +6,6 @@ contributions split by target weight, fractional shares, no tax, FX or fees.
 """
 
 import argparse
-from datetime import date
 from pathlib import Path
 
 import numpy as np

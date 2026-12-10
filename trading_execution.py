@@ -35,6 +35,7 @@ ORDER_CUTOFF_MARGIN_SECONDS = 60
 # Upper bound on order rounds per run (one round per order-check interval).
 MAX_ORDER_CYCLES = 60
 SALE_PROCEEDS_READ_ALLOWANCE_SECONDS = 60
+KIS_MAX_LIST_PAGES = 20
 TREND_STATE_FILE = os.getenv("KIS_TREND_STATE_FILE", "").strip()
 PORTFOLIO_FILE = Path("portfolio.json")
 
@@ -485,14 +486,42 @@ def wait_for_sale_proceeds(read_plan, sold_value, proceeds_target):
     return plan, sale_proceeds_pending(plan, sold_value, proceeds_target)
 
 
+def fetch_kis_list(context, path, tr_id, params, rows_key, label):
+    """Read every page of a KIS list so later orders cannot be cut off at the page size."""
+    headers = {**context["headers"], "tr_id": tr_id}
+    rows = []
+    for _page in range(KIS_MAX_LIST_PAGES):
+        wait_for_kis_request_slot(context)
+        response = context["session"].get(
+            f"{context['base_url']}{path}",
+            headers=headers,
+            params=params,
+            timeout=20,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("rt_cd") != "0":
+            raise ValueError(f"{label} 실패: {payload.get('msg1', '알 수 없는 오류')}")
+        rows.extend(payload.get(rows_key) or [])
+        if response.headers.get("tr_cont") not in ("F", "M"):
+            return rows
+        headers = {**headers, "tr_cont": "N"}
+        params = {
+            **params,
+            "CTX_AREA_FK100": str(payload.get("ctx_area_fk100", "")).strip(),
+            "CTX_AREA_NK100": str(payload.get("ctx_area_nk100", "")).strip(),
+        }
+    raise ValueError(f"{label}가 {KIS_MAX_LIST_PAGES}페이지를 넘었습니다.")
+
+
 def fetch_today_orders(context):
     """Read today's cash orders before placing anything to prevent duplicate runs."""
     today = datetime.now(kis_client.KST).strftime("%Y%m%d")
-    wait_for_kis_request_slot(context)
-    response = context["session"].get(
-        f"{context['base_url']}/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
-        headers={**context["headers"], "tr_id": kis_tr_id(context, "TTTC0081R", "VTTC0081R")},
-        params={
+    return fetch_kis_list(
+        context,
+        "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
+        kis_tr_id(context, "TTTC0081R", "VTTC0081R"),
+        {
             "CANO": context["account_no"],
             "ACNT_PRDT_CD": context["product_code"],
             "INQR_STRT_DT": today,
@@ -509,23 +538,19 @@ def fetch_today_orders(context):
             "CTX_AREA_NK100": "",
             "EXCG_ID_DVSN_CD": "KRX",
         },
-        timeout=20,
+        "output1",
+        "KIS 당일 주문조회",
     )
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("rt_cd") != "0":
-        raise ValueError(f"KIS 당일 주문조회 실패: {payload.get('msg1', '알 수 없는 오류')}")
-    return payload.get("output1") or []
 
 
 def fetch_cancelable_orders(context):
     if context.get("is_paper"):
         return []
-    wait_for_kis_request_slot(context)
-    response = context["session"].get(
-        f"{context['base_url']}/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl",
-        headers={**context["headers"], "tr_id": "TTTC0084R"},
-        params={
+    return fetch_kis_list(
+        context,
+        "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl",
+        "TTTC0084R",
+        {
             "CANO": context["account_no"],
             "ACNT_PRDT_CD": context["product_code"],
             "INQR_DVSN_1": "0",
@@ -533,13 +558,9 @@ def fetch_cancelable_orders(context):
             "CTX_AREA_FK100": "",
             "CTX_AREA_NK100": "",
         },
-        timeout=20,
+        "output",
+        "KIS 취소가능주문조회",
     )
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("rt_cd") != "0":
-        raise ValueError(f"KIS 취소가능주문조회 실패: {payload.get('msg1', '알 수 없는 오류')}")
-    return payload.get("output") or []
 
 
 def cancel_unfilled_order(order, cancelable, context):
