@@ -461,6 +461,12 @@ def main():
         raise ValueError("lookback_days는 HMA200 검증을 위해 300 이상이어야 합니다.")
 
     config = load_config()
+    trend = config.get("trend_strategy", {})
+    if not trend.get("enabled") or not trend.get("signals"):
+        raise SystemExit(
+            "HMA 백테스트는 trend_strategy가 켜져 있어야 실행됩니다. "
+            "현재는 고정 비중이라 비교 대상이 없습니다. --timing-research는 그대로 사용할 수 있습니다."
+        )
     cache_file = kis_client.env_value("KIS_ACCESS_TOKEN_CACHE_FILE")
     evaluation_end = datetime.now(kis_client.KST).date()
     evaluation_start = evaluation_end - timedelta(days=args.lookback_days)

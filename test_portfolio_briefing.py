@@ -311,8 +311,37 @@ class TelegramTests(unittest.TestCase):
         self.assertEqual(session.post.call_count, 1)
         sleep.assert_not_called()
 
+    def test_send_telegram_does_not_resend_after_a_dropped_connection(self):
+        from urllib3.exceptions import ProtocolError
+
+        session = Mock()
+        session.post.side_effect = briefing.requests.exceptions.ConnectionError(
+            ProtocolError("Connection aborted.")
+        )
+        with patch.object(briefing, "TELEGRAM_BOT_TOKEN", "token"), \
+                patch.object(briefing, "TELEGRAM_CHAT_ID", "chat"), \
+                patch.object(briefing, "SEND_TELEGRAM", "1"), \
+                patch.object(briefing, "get_http_session", return_value=session), \
+                patch.object(briefing.time, "sleep") as sleep:
+            self.assertFalse(briefing.send_telegram("hello"))
+        self.assertEqual(session.post.call_count, 1)
+        sleep.assert_not_called()
+
 
 class ConfigurationTests(unittest.TestCase):
+    def test_load_config_requires_a_usable_order_policy(self):
+        with open("trading_config.json", encoding="utf-8") as file:
+            valid = json.load(file)
+        for order_policy in (None, {"first_order_check_minutes": 5}, {**valid["order_policy"], "max_buy_price_increase_pct": -1}):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as file:
+                json.dump({**valid, "order_policy": order_policy}, file)
+                file.flush()
+                with self.assertRaisesRegex(ValueError, "order_policy"):
+                    strategy.load_config(file.name)
+
+    def test_year_end_closing_day_is_not_a_trading_day(self):
+        self.assertFalse(market_calendar.is_krx_trading_day(datetime(2026, 12, 31).date()))
+
     def test_repository_config_uses_fixed_us_equity_weights(self):
         config = strategy.load_config()
 
@@ -677,6 +706,51 @@ class KisBalanceTests(unittest.TestCase):
         self.assertEqual(quote["price"], 22000)
         self.assertEqual(quote["chg_pct"], 200 / 21800 * 100)
         self.assertEqual(quote["provider"], "KIS")
+
+
+class KisListPagingTests(unittest.TestCase):
+    def test_fetch_today_orders_follows_continuation_pages(self):
+        pages = [
+            ({"tr_cont": "M"}, {"rt_cd": "0", "output1": [{"odno": "1"}],
+                                "ctx_area_fk100": "FK", "ctx_area_nk100": "NK"}),
+            ({"tr_cont": "D"}, {"rt_cd": "0", "output1": [{"odno": "2"}]}),
+        ]
+        calls = []
+
+        class Session:
+            def get(self, url, headers, params, timeout):
+                calls.append((headers.get("tr_cont"), params["CTX_AREA_FK100"], params["CTX_AREA_NK100"]))
+                response_headers, payload = pages[len(calls) - 1]
+                return SimpleNamespace(
+                    headers=response_headers, json=lambda: payload, raise_for_status=lambda: None
+                )
+
+        context = {
+            "base_url": "https://example.test",
+            "headers": {},
+            "session": Session(),
+            "account_no": "12345678",
+            "product_code": "01",
+        }
+        with patch.object(trading, "wait_for_kis_request_slot"):
+            rows = trading.fetch_today_orders(context)
+
+        self.assertEqual([row["odno"] for row in rows], ["1", "2"])
+        self.assertEqual(calls, [(None, "", ""), ("N", "FK", "NK")])
+
+    def test_fetch_kis_list_stops_at_the_page_cap(self):
+        class Session:
+            def get(self, url, headers, params, timeout):
+                return SimpleNamespace(
+                    headers={"tr_cont": "M"},
+                    json=lambda: {"rt_cd": "0", "output": []},
+                    raise_for_status=lambda: None,
+                )
+
+        context = {"base_url": "https://example.test", "headers": {}, "session": Session()}
+        with patch.object(trading, "wait_for_kis_request_slot"), \
+                self.assertRaisesRegex(ValueError, "페이지를 넘었습니다"):
+            trading.fetch_kis_list(context, "/x", "TR", {}, "output", "KIS 테스트조회")
 
 
 class TradingPlanTests(unittest.TestCase):
@@ -1971,6 +2045,18 @@ class ContentTests(unittest.TestCase):
 
         self.assertNotIn("📊 조정", telegram)
         self.assertIn("## 📊 리밸런싱", markdown)
+
+    def test_rebalancing_lines_mark_assets_over_the_sell_band(self):
+        quotes = [
+            {"display": "S&P", "target_weight_pct": 70, "weight_pct": 72.5},
+            {"display": "NDX", "target_weight_pct": 30, "weight_pct": 28.5},
+        ]
+
+        rows = briefing.build_rebalancing_lines(quotes, 2)
+
+        self.assertEqual(rows[0][3], "밴드 2%p 초과 → 목표까지 매도")
+        self.assertEqual(rows[1][3], "신규 매수 우선")
+        self.assertEqual(briefing.build_rebalancing_lines(quotes)[0][3], "신규 매수 보류")
 
     def test_build_content_shows_zero_share_tracking_asset_without_position_values(self):
         quotes = [

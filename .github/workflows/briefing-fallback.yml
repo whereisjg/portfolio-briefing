@@ -18,6 +18,12 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           today=$(TZ=Asia/Seoul date +%Y-%m-%d)
+          # GitHub can delay scheduled runs by hours; only dispatch while orders can still be placed.
+          now=$(TZ=Asia/Seoul date +%H%M)
+          if [ "$now" -lt 1000 ] || [ "$now" -ge 1500 ]; then
+            echo "Outside the 10:00~15:00 KST fallback window (${now}); not dispatching."
+            exit 0
+          fi
           started=$(gh run list --repo "$REPOSITORY" --workflow briefing.yml --branch main --limit 20 \
             --json createdAt,displayTitle --jq \
             ".[] | select(.createdAt | startswith(\"${today}\")) | select((.displayTitle // \"\") | contains(\"[isa:orders]\"))")
